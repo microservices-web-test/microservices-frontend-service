@@ -1,56 +1,89 @@
 # microservices-frontend-service
 
-The **frontend microservice** for the microservices demo. A small Node.js /
-Express app that serves a web page with two buttons and acts as a
-**Backend-for-Frontend (BFF)**: it proxies the browser's button clicks, over the
-internal Docker/Kubernetes network, to the `auth-service` and `payment-service`
-(which live in their own separate repositories).
+The **frontend** for the microservices demo: a **React + TypeScript** single-page app
+built with **Vite** and served by **nginx**. nginx also acts as a small
+Backend-for-Frontend (BFF), forwarding the browser's `/api/*` calls to the backend
+services over the internal network.
 
-This is a standalone repository containing **only** the frontend application.
-
-## Contents
-
-```
-.
-├── server.js            # Express app + server-side proxy to the backends
-├── public/index.html    # The two-button UI
-├── package.json
-├── Dockerfile           # node:20-alpine, non-root, listens on :8080
-└── docker-compose.yml   # Runs the frontend on the shared microservices-net
-```
+This repository contains **application source code only**. All Kubernetes manifests
+live in the GitOps repo
+[`microservices-app-config`](https://github.com/microservices-web-test/microservices-app-config)
+under `apps/microservices-frontend-service/`, and are deployed by Argo CD.
 
 ## How it works
 
-- Serves static UI from `public/`.
-- `GET /api/auth`    → proxies to `BACKEND_AUTH_URL`    (default `http://auth-service:3000`)
-- `GET /api/payment` → proxies to `BACKEND_PAYMENT_URL` (default `http://payment-service:5000`)
-- `GET /healthz`     → liveness/readiness probe
+```
+browser ──▶ nginx :8080 ──┬─ /                 static React bundle
+                          ├─ /api/auth     ──▶ auth-service.microservices.svc.cluster.local:3000
+                          ├─ /api/payment  ──▶ payment-service.microservices.svc.cluster.local:5000
+                          ├─ /healthz          probe endpoint (returns {"status":"ok"})
+                          └─ /stub_status      nginx metrics (localhost only, for the exporter)
+```
 
-The browser can't resolve in-cluster service names, so this service forwards the
-calls from inside the network and relays the responses back.
+The browser cannot resolve in-cluster service names, so nginx forwards the calls from
+inside the cluster and relays the responses. Routing lives in `nginx.conf`.
 
-## Run locally
+## Layout
 
-This service talks to the other services over a shared external Docker network.
+```
+src/                  React app
+index.html            Vite entry
+vite.config.ts        build config + dev-server proxy for /api/*
+nginx.conf            production config (cluster service names)
+nginx.local.conf      config used by docker-compose
+Dockerfile            multi-stage: node build → nginx-unprivileged runtime (:8080, non-root)
+```
+
+## Develop
 
 ```bash
-# once (shared by all services):
-docker network create microservices-net
+npm ci
+npm run dev           # Vite dev server; proxies /api/* (see vite.config.ts)
+npm run lint
+npm run typecheck
+npm test
+npm run build         # production bundle in dist/
+```
 
-docker-compose up -d --build
+## Run the production image locally
+
+```bash
+docker network create microservices-net     # once, shared with the other services
+docker compose up -d --build
 # open http://localhost:8088
 ```
 
-> Mapped to host port **8088** (host 8080 was already in use). Change the
-> `ports:` mapping in `docker-compose.yml` if you prefer another port.
-
-For the full multi-service walkthrough (auth + payment + their databases) see
+For the whole stack (auth + payment + databases) see
 `microservices-infra/LOCAL-SETUP.md`.
 
-## Configuration (env vars)
+## CI/CD
 
-| Variable              | Default                        |
-| --------------------- | ------------------------------ |
-| `PORT`                | `8080`                         |
-| `BACKEND_AUTH_URL`    | `http://auth-service:3000`     |
-| `BACKEND_PAYMENT_URL` | `http://payment-service:5000`  |
+```
+git push → Jenkins CI → test → build → scan → push to Docker Hub
+                                              → commit new tag to config repo
+                                                         ↓
+                                         Argo CD deploys to the cluster
+```
+
+**Jenkins (CI only)**, defined in `Jenkinsfile`:
+
+1. Test
+2. Build the image
+3. Scan with Trivy (skipped if not installed on the agent)
+4. Push `nandul2424/microservices-frontend-service:<build>-<sha>` (and `latest`) to Docker Hub
+5. Commit the new tag to `apps/microservices-frontend-service/` in the config repo
+
+Jenkins has **no cluster credentials**. Argo CD deploys from the config repo.
+GitHub Actions (`.github/workflows`) runs PR checks.
+
+## Deployed shape (in the config repo)
+
+- `Deployment` with an **nginx-prometheus-exporter sidecar** (metrics port `9113`,
+  scraped by a `PodMonitor`)
+- `NodePort` Service `frontend-service`: port 80 → container 8080, exposed on node
+  port **30080**
+- No database and no migrations
+
+To change anything about how it runs, open a pull request against the config repo, not
+this one.
+
